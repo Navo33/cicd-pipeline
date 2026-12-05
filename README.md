@@ -99,15 +99,17 @@ Two jobs, so a bad candidate fails *before* anyone is asked to approve it:
 | Promote to Production (env `production`, required reviewer) | 3a | Retag `release-<sha>` | Runs only after a reviewer approves. Tags the verified image as a release, again with no rebuild. |
 | | 3b | Deploy placeholder | Echoes that the production deploy is out of scope. |
 
-## Moving staging to a real VM
+## Staging targets
 
-The tests only know `STAGING_URL`, and the deploy logic lives in `scripts/deploy-staging.sh`. To deploy to a VM instead of the runner, set these **Environment variables** on the `staging` environment (Settings → Environments → staging):
+The tests only know `STAGING_URL`, and all deploy logic lives in `scripts/deploy-staging.sh`. The target is picked from the `staging` environment's settings (Settings → Environments → staging), first match wins:
 
-- `STAGING_SSH_HOST`: VM hostname/IP. When it's set, the script SSHes in and runs `docker pull` / `docker run` there.
-- `STAGING_SSH_USER`: SSH user (default `deploy`)
-- `STAGING_URL`: e.g. `http://<vm-ip>:3000`
+| Target | Configure | How it deploys |
+|---|---|---|
+| **Render** (current) | Secret `RENDER_DEPLOY_HOOK`, variable `STAGING_URL=https://<service>.onrender.com` | POSTs the deploy hook with `imgURL=ghcr.io/...:<sha>`, so Render runs the exact image CI built. The service must be **image-backed** with GHCR registry credentials. |
+| VM over SSH | Variables `STAGING_SSH_HOST`, `STAGING_SSH_USER`, `STAGING_URL=http://<vm-ip>:3000` | SSHes in, runs `docker pull` + `docker run`. Add an SSH key step (e.g. `webfactory/ssh-agent`) before **2. Deploy to staging**; the VM needs `docker login ghcr.io`. |
+| Runner (fallback) | nothing set | `docker run -p 3000:3000` on the GitHub runner; `STAGING_URL` defaults to `http://localhost:3000`. |
 
-Then add an SSH key step (e.g. `webfactory/ssh-agent` with a `STAGING_SSH_KEY` secret) before **2. Deploy to staging**. The VM also needs `docker login ghcr.io` (or a public package). No test changes are needed.
+The smoke test waits for `/health` to report the new SHA, so asynchronous deploys like Render's are covered: the job only moves on once the new version is actually live. Rollback uses the same script, so it redeploys the previous image to whichever target is active.
 
 ## Swapping in the real app
 
