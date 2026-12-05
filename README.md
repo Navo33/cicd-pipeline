@@ -1,5 +1,7 @@
 # cicd-pipeline
 
+[![CI/CD Pipeline](https://github.com/Navo33/cicd-pipeline/actions/workflows/pipeline.yml/badge.svg?branch=dev)](https://github.com/Navo33/cicd-pipeline/actions/workflows/pipeline.yml)
+
 GitHub Actions CI/CD pipeline: **CI on every PR and push, CD to staging on merge to `dev`, and a manual production approval gate on merge to `main`**. Images are built once on `dev`, and only images that passed staging can be promoted.
 
 ## Branch strategy
