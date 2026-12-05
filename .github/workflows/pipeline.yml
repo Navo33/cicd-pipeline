@@ -86,6 +86,7 @@ jobs:
       STAGING_URL: ${{ vars.STAGING_URL || 'http://localhost:3000' }}
       STAGING_SSH_HOST: ${{ vars.STAGING_SSH_HOST }}
       STAGING_SSH_USER: ${{ vars.STAGING_SSH_USER }}
+      RENDER_DEPLOY_HOOK: ${{ secrets.RENDER_DEPLOY_HOOK }}
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     steps:
       - name: "Prepare: checkout deploy scripts and acceptance tests"
@@ -145,11 +146,11 @@ jobs:
           fi
           echo "::warning::Deployment of $GITHUB_SHA failed - rolling staging back to $PREV_IMAGE"
           ./scripts/deploy-staging.sh "$PREV_IMAGE"
-          ./scripts/smoke-test.sh "$STAGING_URL" "$PREV_SHA" 120
+          ./scripts/smoke-test.sh "$STAGING_URL" "$PREV_SHA" 300
           echo "Rolled back staging to \`$PREV_IMAGE\`" >> "$GITHUB_STEP_SUMMARY"
 
-      - name: "Show staging container logs"
-        if: always() && env.STAGING_SSH_HOST == ''
+      - name: "Show staging container logs (runner target only)"
+        if: always() && env.STAGING_SSH_HOST == '' && env.RENDER_DEPLOY_HOOK == ''
         run: docker logs staging-app 2>&1 | tail -50 || true
 
   verify-release-candidate:
