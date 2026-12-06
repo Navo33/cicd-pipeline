@@ -8,7 +8,7 @@ GitHub Actions CI/CD pipeline: **CI on every PR and push, CD to staging on merge
 
 | Event | What runs |
 |---|---|
-| PR into `dev` or `main` | CI steps 1–5 (lint + unit tests) |
+| PR into `dev` or `main` | CI steps 1–6 (lint, unit tests, Docker build check; no publish) |
 | Push / merge to `dev` | CI 1–7 (adds build + publish) → **CD Staging** (deploy, smoke, acceptance, tag `staging-passed-<sha>` or roll back) |
 | Push / merge to `main` | CI 1–5 → **Verify release candidate** → **Promote to Production** (waits for manual approval) |
 
@@ -70,10 +70,10 @@ flowchart TB
 | 3 | Install deps | `pnpm install --frozen-lockfile` with the pnpm store cached. The frozen lockfile makes builds reproducible and fails if `package.json` and the lockfile drift. |
 | 4 | Lint | `pnpm lint` (ESLint). The cheapest check, so it runs first. |
 | 5 | Unit tests | `pnpm test` (Vitest + supertest, in-process, no network). Fast feedback on logic. |
-| 6 | Build Docker image | **Push to `dev` only.** Builds once with `APP_VERSION=<commit SHA>` baked in, so the running app can prove which build it is. |
+| 6 | Build Docker image | **PRs and pushes to `dev`.** Builds with `APP_VERSION=<commit SHA>` baked in, so the running app can prove which build it is. On a PR this is only a build check (a broken Dockerfile or frontend build fails the PR); nothing is published. |
 | 7 | Publish to GHCR | **Push to `dev` only.** Pushes `ghcr.io/<owner>/<repo>:<sha>` (lowercased). A SHA tag is immutable and traceable, unlike `latest`. |
 
-PRs run only steps 1–5: there's no point publishing an image for unmerged code. Pushes to `main` also run only 1–5, because production promotes the image already verified on staging instead of building a new one.
+PRs run steps 1–6 but never step 7: unmerged code gets built, so build errors surface before merge, but no image is published. Pushes to `main` also run only 1–5, because production promotes the image already verified on staging instead of building a new one.
 
 ### CD · Staging (job `deploy-staging`, GitHub Environment `staging`)
 
@@ -117,22 +117,24 @@ The pipeline is app-agnostic. The real app only has to provide:
 
 1. `pnpm lint`, `pnpm test`, `pnpm test:acceptance` scripts in `package.json`
 2. A committed `pnpm-lock.yaml`
-3. A `Dockerfile` that accepts `ARG APP_VERSION` and serves on container port `3000`
-4. `GET /health` returning `{"status":"ok","version":"<APP_VERSION>"}`
+3. A `Dockerfile` that accepts `ARG APP_VERSION` and serves on `$PORT` (default `3000`)
+4. `GET /health` returning `{"status":"ok","version":"<APP_VERSION>"}` (static sites: serve a build-time `health.json`)
 5. Acceptance tests that read their target from `process.env.STAGING_URL`
 
 Replace `src/`, `tests/`, `Dockerfile` and `package.json` with the real app's. Leave `.github/workflows/pipeline.yml` and `scripts/` unchanged.
 
-## Sample app (placeholder)
+## Sample app (placeholder frontend)
 
-Node 22 + Express, in-memory storage.
+React 19 + Vite, served by nginx. It shows the deployed commit SHA by fetching `/health`.
 
-| Method | Path | Response |
-|---|---|---|
-| GET | `/health` | `{status:"ok", version}` |
-| GET | `/api/items` | list of items |
-| GET | `/api/items/:id` | item, or 404 |
-| POST | `/api/items` | 201 with item; 400 if `name` is missing or empty |
+| Piece | How |
+|---|---|
+| Build | `pnpm build` → `vite build`, then `scripts/write-health.mjs` writes `dist/health.json` = `{status:"ok", version:<APP_VERSION>}` |
+| Image | Multi-stage `Dockerfile`: `node:22-alpine` builds, `nginxinc/nginx-unprivileged` (non-root) serves `dist/` |
+| `/health` | nginx maps `/health` to `health.json`, so a static site still satisfies the pipeline's health contract |
+| Port | nginx listens on `$PORT` (default 3000; Render injects its own), via `nginx/default.conf.template` |
+| Unit tests | Vitest + jsdom + Testing Library (`tests/unit`) |
+| Acceptance tests | `fetch` against `STAGING_URL`: page shell, JS bundle, SPA route fallback, `/health` |
 
 ```bash
 pnpm install
@@ -142,3 +144,5 @@ docker build --build-arg APP_VERSION=local -t app .
 docker run -d -p 3000:3000 app
 STAGING_URL=http://localhost:3000 pnpm test:acceptance
 ```
+
+Frontends need dev dependencies to build, so the Dockerfile installs with `pnpm install --frozen-lockfile` in the build stage; only the compiled `dist/` reaches the final image.

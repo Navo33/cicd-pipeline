@@ -50,8 +50,8 @@ jobs:
       - name: "5. Unit tests"
         run: pnpm test
 
-      - name: "6. Build Docker image"
-        if: github.event_name == 'push' && github.ref == 'refs/heads/dev'
+      - name: "6. Build Docker image (PRs: build check only, no publish)"
+        if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/dev')
         run: |
           IMAGE="${REGISTRY}/${GITHUB_REPOSITORY,,}:${GITHUB_SHA}"
           echo "IMAGE=$IMAGE" >> "$GITHUB_ENV"
