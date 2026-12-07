@@ -3,7 +3,7 @@ name: Build, Test and Release Pipeline
 # Branch flow:
 #   feature branches -> PR into dev       : integration checks only (lint, unit tests, Docker build check)
 #   push to dev / PR dev -> main          : integration checks only
-#   merge to main                         : build + publish image, deploy to staging, smoke test,
+#   merge to main                         : build + publish image, deploy to staging (Amazon ECS), smoke test,
 #                                           acceptance tests, mark staging-passed (or roll back),
 #                                           then wait for review approval and release to production
 
@@ -145,7 +145,7 @@ jobs:
 
   # ───────────────────── Stage 5: Staging (merge to main) ─────────────────────
   deploy-staging:
-    name: "5. Deploy · release the image to staging"
+    name: "5. Deploy · release the image to staging (Amazon ECS)"
     needs: [trigger, publish-image]
     runs-on: ubuntu-latest
     environment:
@@ -154,63 +154,89 @@ jobs:
     permissions:
       contents: read
       packages: read
+      id-token: write
     outputs:
       prev_sha: ${{ steps.previous.outputs.prev_sha }}
-      prev_image: ${{ steps.previous.outputs.prev_image }}
+      prev_task_definition: ${{ steps.previous.outputs.prev_task_definition }}
     env:
       IMAGE: ${{ needs.trigger.outputs.image }}
       STAGING_URL: ${{ vars.STAGING_URL }}
-      STAGING_SSH_HOST: ${{ vars.STAGING_SSH_HOST }}
-      STAGING_SSH_USER: ${{ vars.STAGING_SSH_USER }}
-      RENDER_DEPLOY_HOOK: ${{ secrets.RENDER_DEPLOY_HOOK }}
-      STAGING_PORT: ${{ vars.STAGING_PORT }}
-      STAGING_CONTAINER: ${{ vars.STAGING_CONTAINER }}
-      REGISTRY_USER: ${{ github.actor }}
-      REGISTRY_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      ECR_IMAGE: ${{ vars.ECR_REPOSITORY_URI }}:${{ github.sha }}
+      ECS_CLUSTER: ${{ vars.ECS_CLUSTER }}
+      ECS_SERVICE: ${{ vars.ECS_SERVICE }}
+      ECS_TASK_FAMILY: ${{ vars.ECS_TASK_FAMILY }}
     steps:
-      - name: "Checkout deploy scripts"
-        uses: actions/checkout@v5
-
-      - name: "Check a staging target is configured"
+      - name: "Check the staging environment is configured"
+        env:
+          REQUIRED: >-
+            STAGING_URL=${{ vars.STAGING_URL }} AWS_REGION=${{ vars.AWS_REGION }}
+            AWS_DEPLOY_ROLE_ARN=${{ vars.AWS_DEPLOY_ROLE_ARN }} ECR_REPOSITORY_URI=${{ vars.ECR_REPOSITORY_URI }}
+            ECS_CLUSTER=${{ vars.ECS_CLUSTER }} ECS_SERVICE=${{ vars.ECS_SERVICE }}
+            ECS_TASK_FAMILY=${{ vars.ECS_TASK_FAMILY }} ECS_CONTAINER_NAME=${{ vars.ECS_CONTAINER_NAME }}
         run: |
-          if [[ -z "$STAGING_URL" ]]; then
-            echo "::error::STAGING_URL is not set on the staging environment."
+          missing=0
+          for pair in $REQUIRED; do
+            if [[ "$pair" == *= ]]; then echo "::error::${pair%=} is not set on the staging environment."; missing=1; fi
+          done
+          if [[ $missing == 1 ]]; then
+            echo "Run scripts/aws/setup-staging-ecs.sh to create the AWS resources and set these variables."
             exit 1
           fi
-          if [[ -z "$RENDER_DEPLOY_HOOK" && -z "$STAGING_SSH_HOST" ]]; then
-            echo "::error::Set RENDER_DEPLOY_HOOK (secret) or STAGING_SSH_HOST (variable) on the staging environment."
-            exit 1
-          fi
 
-      - name: "Use the exact image that was published (no rebuild)"
+      - name: "Sign in to AWS with a short-lived role (OIDC, no stored keys)"
+        uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      - name: "Log in to Amazon ECR"
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: "Log in to GHCR"
+        run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login "$REGISTRY" -u "${{ github.actor }}" --password-stdin
+
+      - name: "Copy the exact published image into ECR (no rebuild, same digest)"
         run: |
-          echo "${{ secrets.GITHUB_TOKEN }}" | docker login "$REGISTRY" -u "${{ github.actor }}" --password-stdin
-          docker buildx imagetools inspect "$IMAGE" | sed -n '1,6p'
+          docker buildx imagetools create -t "$ECR_IMAGE" "$IMAGE"
+          docker buildx imagetools inspect "$ECR_IMAGE" | sed -n '1,4p'
 
-      - name: "Record the version staging runs now (rollback target)"
+      - name: "Record what staging runs now (rollback target)"
         id: previous
         run: |
+          read -r PREV_TD DESIRED < <(aws ecs describe-services --cluster "$ECS_CLUSTER" --services "$ECS_SERVICE" \
+            --query 'services[0].[taskDefinition,desiredCount]' --output text)
           BODY=$(curl -fsS --max-time 10 "${STAGING_URL%/}/health" 2>/dev/null || true)
           PREV_SHA=$(jq -r '.version // empty' <<<"$BODY" 2>/dev/null || true)
-          PREV_IMAGE="${{ needs.trigger.outputs.image_base }}:${PREV_SHA}"
-          if [[ "$PREV_SHA" =~ ^[0-9a-f]{40}$ && "$PREV_SHA" != "$GITHUB_SHA" ]] \
-            && docker buildx imagetools inspect "$PREV_IMAGE" > /dev/null 2>&1; then
+          if [[ "$DESIRED" -ge 1 && "$PREV_SHA" =~ ^[0-9a-f]{40}$ && "$PREV_SHA" != "$GITHUB_SHA" ]]; then
+            echo "prev_task_definition=$PREV_TD" >> "$GITHUB_OUTPUT"
             echo "prev_sha=$PREV_SHA" >> "$GITHUB_OUTPUT"
-            echo "prev_image=$PREV_IMAGE" >> "$GITHUB_OUTPUT"
-            echo "Staging currently runs ${PREV_SHA}; that image is the rollback target."
+            echo "Staging runs ${PREV_SHA} (${PREV_TD##*/}); that is the rollback target."
           else
-            echo "No usable current version on staging (${PREV_SHA:-unreachable}); rollback will be skipped."
+            echo "Nothing healthy on staging to roll back to (${PREV_SHA:-unreachable}); rollback will be skipped."
           fi
 
-      - name: "Set up SSH access to the staging server"
-        if: env.STAGING_SSH_HOST != ''
-        env:
-          STAGING_SSH_KEY: ${{ secrets.STAGING_SSH_KEY }}
-          STAGING_SSH_KNOWN_HOSTS: ${{ vars.STAGING_SSH_KNOWN_HOSTS }}
-        run: ./scripts/setup-ssh.sh
+      - name: "Fetch the current task definition"
+        run: |
+          aws ecs describe-task-definition --task-definition "$ECS_TASK_FAMILY" \
+            --query taskDefinition --output json > task-definition.json
 
-      - name: "Deploy to staging"
-        run: ./scripts/deploy-staging.sh "$IMAGE"
+      - name: "Point the task definition at this commit's image"
+        id: render
+        uses: aws-actions/amazon-ecs-render-task-definition@v1
+        with:
+          task-definition: task-definition.json
+          container-name: ${{ vars.ECS_CONTAINER_NAME }}
+          image: ${{ env.ECR_IMAGE }}
+
+      - name: "Deploy to ECS and wait until the service is stable"
+        uses: aws-actions/amazon-ecs-deploy-task-definition@v2
+        with:
+          task-definition: ${{ steps.render.outputs.task-definition }}
+          cluster: ${{ vars.ECS_CLUSTER }}
+          service: ${{ vars.ECS_SERVICE }}
+          desired-count: 1
+          wait-for-service-stability: true
+          wait-for-minutes: 10
 
   smoke-test:
     name: "6. Smoke test · wait until staging runs this commit"
@@ -287,54 +313,49 @@ jobs:
           echo "Staging passed: tagged \`$PASSED\`" >> "$GITHUB_STEP_SUMMARY"
 
   rollback-staging:
-    name: "Roll back staging to the previous image"
+    name: "Roll back staging to the previous version"
     needs: [deploy-staging, smoke-test, acceptance-tests]
     if: >-
       always() && (needs.deploy-staging.result == 'failure' ||
       needs.smoke-test.result == 'failure' || needs.acceptance-tests.result == 'failure')
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      packages: read
     environment:
       name: staging
       url: ${{ vars.STAGING_URL }}
+    permissions:
+      contents: read
+      id-token: write
     env:
       STAGING_URL: ${{ vars.STAGING_URL }}
-      STAGING_SSH_HOST: ${{ vars.STAGING_SSH_HOST }}
-      STAGING_SSH_USER: ${{ vars.STAGING_SSH_USER }}
-      RENDER_DEPLOY_HOOK: ${{ secrets.RENDER_DEPLOY_HOOK }}
-      STAGING_PORT: ${{ vars.STAGING_PORT }}
-      STAGING_CONTAINER: ${{ vars.STAGING_CONTAINER }}
-      REGISTRY_USER: ${{ github.actor }}
-      REGISTRY_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       PREV_SHA: ${{ needs.deploy-staging.outputs.prev_sha }}
-      PREV_IMAGE: ${{ needs.deploy-staging.outputs.prev_image }}
+      PREV_TASK_DEFINITION: ${{ needs.deploy-staging.outputs.prev_task_definition }}
     steps:
-      - name: "Checkout deploy scripts"
+      - name: "Checkout smoke test script"
         uses: actions/checkout@v5
 
-      - name: "Set up SSH access to the staging server"
-        if: env.STAGING_SSH_HOST != ''
-        env:
-          STAGING_SSH_KEY: ${{ secrets.STAGING_SSH_KEY }}
-          STAGING_SSH_KNOWN_HOSTS: ${{ vars.STAGING_SSH_KNOWN_HOSTS }}
-        run: ./scripts/setup-ssh.sh
+      - name: "Sign in to AWS with a short-lived role (OIDC, no stored keys)"
+        if: env.PREV_TASK_DEFINITION != ''
+        uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
 
-      - name: "Redeploy the previous image"
+      - name: "Switch the ECS service back to the previous task definition"
         run: |
-          if [[ -z "$PREV_IMAGE" ]]; then
-            echo "::warning::No previous image to roll back to; staging left as-is."
+          if [[ -z "$PREV_TASK_DEFINITION" ]]; then
+            echo "::warning::No previous version to roll back to; staging left as-is."
             exit 0
           fi
-          echo "::warning::Deployment of $GITHUB_SHA failed - rolling staging back to $PREV_IMAGE"
-          ./scripts/deploy-staging.sh "$PREV_IMAGE"
+          echo "::warning::Deployment of $GITHUB_SHA failed - rolling staging back to ${PREV_TASK_DEFINITION##*/}"
+          aws ecs update-service --cluster "${{ vars.ECS_CLUSTER }}" --service "${{ vars.ECS_SERVICE }}" \
+            --task-definition "$PREV_TASK_DEFINITION" --desired-count 1 > /dev/null
+          aws ecs wait services-stable --cluster "${{ vars.ECS_CLUSTER }}" --services "${{ vars.ECS_SERVICE }}"
 
       - name: "Confirm staging runs the previous version again"
+        if: env.PREV_TASK_DEFINITION != ''
         run: |
-          [[ -z "$PREV_IMAGE" ]] && exit 0
           ./scripts/smoke-test.sh "$STAGING_URL" "$PREV_SHA" 300
-          echo "Rolled back staging to \`$PREV_IMAGE\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "Rolled staging back to \`${PREV_TASK_DEFINITION##*/}\` (${PREV_SHA})" >> "$GITHUB_STEP_SUMMARY"
 
   # ───────────────────── Stage 9: Production (after review) ─────────────────────
   release-production:
