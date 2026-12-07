@@ -84,6 +84,10 @@ aws iam get-open-id-connect-provider --open-id-connect-provider-arn "$OIDC_ARN" 
   aws iam create-open-id-connect-provider --url "https://${OIDC_HOST}" --client-id-list sts.amazonaws.com >/dev/null
 
 step "Deploy role ${DEPLOY_ROLE} (only ${REPO}, environment staging)"
+# GitHub may put immutable owner/repo IDs in the token subject; ask for the exact prefix.
+SUB_PREFIX=$(gh api "repos/${REPO}/actions/oidc/customization/sub" --jq '.sub_claim_prefix // empty' 2>/dev/null || true)
+SUB_PREFIX="${SUB_PREFIX:-repo:${REPO}}"
+echo "    OIDC subject: ${SUB_PREFIX}:environment:staging"
 TRUST=$(cat <<JSON
 {
   "Version": "2012-10-17",
@@ -94,7 +98,7 @@ TRUST=$(cat <<JSON
     "Condition": {
       "StringEquals": {
         "${OIDC_HOST}:aud": "sts.amazonaws.com",
-        "${OIDC_HOST}:sub": "repo:${REPO}:environment:staging"
+        "${OIDC_HOST}:sub": "${SUB_PREFIX}:environment:staging"
       }
     }
   }]
