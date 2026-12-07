@@ -69,15 +69,32 @@ Verify runs as its own stage *before* the approval wait, so a bad candidate fail
 
 ## Staging targets
 
-The tests only know `STAGING_URL`, and all deploy logic lives in `scripts/deploy-staging.sh`. The target is picked from the `staging` environment's settings (Settings → Environments → staging), first match wins:
+The tests only know `STAGING_URL`, and all deploy logic lives in `scripts/deploy-staging.sh`. The target comes from the `staging` environment's settings, first match wins:
 
 | Target | Configure | How it deploys |
 |---|---|---|
-| **Render** (current) | Secret `RENDER_DEPLOY_HOOK`, variable `STAGING_URL=https://<service>.onrender.com` | POSTs the deploy hook with `imgURL=ghcr.io/...:<sha>`, so Render runs the exact image CI built. The service must be **image-backed** with GHCR registry credentials. |
-| VM over SSH | Variables `STAGING_SSH_HOST`, `STAGING_SSH_USER`, `STAGING_URL=http://<vm-ip>:3000` | SSHes in, runs `docker pull` + `docker run`. Add an SSH key step (e.g. `webfactory/ssh-agent`) before **2. Deploy to staging**; the VM needs `docker login ghcr.io`. |
-| Local runs only | nothing set | `deploy-staging.sh` falls back to `docker run -p 3000:3000` on your machine. The workflow does not use this: each stage is a separate job on its own runner, so staging must live outside the runner. |
+| **VM over SSH** (current: AWS EC2) | Secret `STAGING_SSH_KEY`; variables `STAGING_SSH_HOST`, `STAGING_SSH_KNOWN_HOSTS`, `STAGING_URL`; optional `STAGING_SSH_USER` (`deploy`), `STAGING_PORT` (`3000`), `STAGING_CONTAINER` (`staging-app`) | SSHes in, lends the VM the run's temporary registry token, `docker pull` + `docker run`, then logs out. |
+| Render | Secret `RENDER_DEPLOY_HOOK`, variable `STAGING_URL` (and no `STAGING_SSH_HOST`) | POSTs the deploy hook with `imgURL=<image:sha>`. |
+| Local | nothing set | `docker run` on your own machine (not used by the workflow). |
 
-The workflow refuses to deploy unless `STAGING_URL` and a target (Render hook or SSH host) are configured. The smoke test waits for `/health` to report the new SHA, so asynchronous deploys like Render's are covered: the job only moves on once the new version is actually live. Rollback uses the same script, so it redeploys the previous image to whichever target is active.
+The smoke test waits for `/health` to report the new SHA, and rollback uses the same script, so both work for any target.
+
+### Server requirements
+
+- Ubuntu with Docker, and a `deploy` user in the `docker` group
+- SSH key login only (no passwords). GitHub's runners have changing IPs, so port 22 must accept connections from anywhere
+- The app port (default 3000) open
+
+### Reusing this for another repository
+
+Create a key pair for that repo, add the public key to `~deploy/.ssh/authorized_keys` on the server, then:
+
+```bash
+ssh-keyscan -t ed25519 <server-ip> > known_hosts
+./scripts/setup-staging-repo.sh <owner/repo> <server-ip> <private-key-file> known_hosts 3001
+```
+
+Check the scanned fingerprint against the server before trusting it. Two repos on one server need different ports (the last argument) and container names (set from the repo name by the script); open the new port in the firewall.
 
 ## Swapping in the real app
 
