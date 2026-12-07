@@ -91,10 +91,57 @@ jobs:
       - name: "Unit tests"
         run: pnpm test
 
+  code-scan:
+    name: "2. Code scan · SonarQube quality gate"
+    needs: trigger
+    runs-on: ubuntu-latest
+    env:
+      SCAN: ${{ vars.SONAR_ORG != '' && (github.base_ref == 'dev' || github.ref == 'refs/heads/dev') }}
+    steps:
+      - name: "Explain when the scan is skipped"
+        if: env.SCAN != 'true'
+        run: echo "::notice::SonarQube scan not run (it needs SONAR_ORG configured, and runs for dev and PRs into dev)."
+
+      - name: "Checkout source code with full history"
+        if: env.SCAN == 'true'
+        uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - name: "Install dependencies · set up pnpm"
+        if: env.SCAN == 'true'
+        uses: pnpm/action-setup@v6
+
+      - name: "Install dependencies · set up Node 22 with pnpm cache"
+        if: env.SCAN == 'true'
+        uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: "Install dependencies · pnpm install --frozen-lockfile"
+        if: env.SCAN == 'true'
+        run: pnpm install --frozen-lockfile
+
+      - name: "Measure unit test coverage"
+        if: env.SCAN == 'true'
+        run: pnpm test:coverage
+
+      - name: "SonarQube Cloud scan and wait for the quality gate"
+        if: env.SCAN == 'true'
+        uses: SonarSource/sonarqube-scan-action@v8
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+        with:
+          args: >
+            -Dsonar.organization=${{ vars.SONAR_ORG }}
+            -Dsonar.projectKey=${{ vars.SONAR_PROJECT_KEY }}
+            -Dsonar.qualitygate.wait=true
+
   # ───────────────────────── Stage 3: Package ─────────────────────────
   build-image:
     name: "3. Build · package the app as a Docker image"
-    needs: [trigger, lint, unit-tests]
+    needs: [trigger, lint, unit-tests, code-scan]
     if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/dev')
     runs-on: ubuntu-latest
     steps:
@@ -250,8 +297,23 @@ jobs:
       - name: "Install dependencies · pnpm install --frozen-lockfile"
         run: pnpm install --frozen-lockfile
 
-      - name: "Run acceptance tests against STAGING_URL"
+      - name: "Install the Chromium browser for user journeys"
+        run: pnpm exec playwright install --with-deps chromium
+
+      - name: "Run acceptance tests and user journeys against STAGING_URL"
+        env:
+          EXPECTED_VERSION: ${{ github.sha }}
         run: pnpm test:acceptance
+
+      - name: "Keep the browser report (screenshots and traces) if a journey fails"
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: playwright-report
+          path: |
+            playwright-report/
+            test-results/
+          retention-days: 7
 
   mark-staging-passed:
     name: "8. Mark image as staging-passed"

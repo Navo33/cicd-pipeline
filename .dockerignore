@@ -8,3 +8,6 @@ coverage
 .env*
 Dockerfile
 .dockerignore
+playwright-report
+test-results
+coverage
