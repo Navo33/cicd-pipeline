@@ -163,6 +163,10 @@ jobs:
       STAGING_SSH_HOST: ${{ vars.STAGING_SSH_HOST }}
       STAGING_SSH_USER: ${{ vars.STAGING_SSH_USER }}
       RENDER_DEPLOY_HOOK: ${{ secrets.RENDER_DEPLOY_HOOK }}
+      STAGING_PORT: ${{ vars.STAGING_PORT }}
+      STAGING_CONTAINER: ${{ vars.STAGING_CONTAINER }}
+      REGISTRY_USER: ${{ github.actor }}
+      REGISTRY_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     steps:
       - name: "Checkout deploy scripts"
@@ -196,6 +200,13 @@ jobs:
         run: |
           echo "${{ secrets.GITHUB_TOKEN }}" | docker login "$REGISTRY" -u "${{ github.actor }}" --password-stdin
           docker buildx imagetools inspect "$IMAGE" | sed -n '1,6p'
+
+      - name: "Set up SSH access to the staging server"
+        if: env.STAGING_SSH_HOST != ''
+        env:
+          STAGING_SSH_KEY: ${{ secrets.STAGING_SSH_KEY }}
+          STAGING_SSH_KNOWN_HOSTS: ${{ vars.STAGING_SSH_KNOWN_HOSTS }}
+        run: ./scripts/setup-ssh.sh
 
       - name: "Deploy to staging"
         run: ./scripts/deploy-staging.sh "$IMAGE"
@@ -266,6 +277,9 @@ jobs:
       always() && (needs.deploy-staging.result == 'failure' ||
       needs.smoke-test.result == 'failure' || needs.acceptance-tests.result == 'failure')
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read
     environment:
       name: staging
       url: ${{ vars.STAGING_URL }}
@@ -274,11 +288,22 @@ jobs:
       STAGING_SSH_HOST: ${{ vars.STAGING_SSH_HOST }}
       STAGING_SSH_USER: ${{ vars.STAGING_SSH_USER }}
       RENDER_DEPLOY_HOOK: ${{ secrets.RENDER_DEPLOY_HOOK }}
+      STAGING_PORT: ${{ vars.STAGING_PORT }}
+      STAGING_CONTAINER: ${{ vars.STAGING_CONTAINER }}
+      REGISTRY_USER: ${{ github.actor }}
+      REGISTRY_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       PREV_SHA: ${{ needs.deploy-staging.outputs.prev_sha }}
       PREV_IMAGE: ${{ needs.deploy-staging.outputs.prev_image }}
     steps:
       - name: "Checkout deploy scripts"
         uses: actions/checkout@v5
+
+      - name: "Set up SSH access to the staging server"
+        if: env.STAGING_SSH_HOST != ''
+        env:
+          STAGING_SSH_KEY: ${{ secrets.STAGING_SSH_KEY }}
+          STAGING_SSH_KNOWN_HOSTS: ${{ vars.STAGING_SSH_KNOWN_HOSTS }}
+        run: ./scripts/setup-ssh.sh
 
       - name: "Redeploy the previous image"
         run: |
