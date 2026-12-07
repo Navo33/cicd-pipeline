@@ -1,4 +1,11 @@
-name: CI/CD Pipeline
+name: Build, Test and Release Pipeline
+
+# Branch flow:
+#   feature branches -> PR into dev       : integration checks only (lint, unit tests, Docker build check)
+#   push to dev / PR dev -> main          : integration checks only
+#   merge to main                         : build + publish image, deploy to staging, smoke test,
+#                                           acceptance tests, mark staging-passed (or roll back),
+#                                           then wait for review approval and release to production
 
 on:
   push:
@@ -9,205 +16,342 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 env:
   REGISTRY: ghcr.io
 
 jobs:
-  ci:
-    name: "CI · Lint, Test, Build & Publish"
+  # ───────────────────────── Stage 1: Trigger ─────────────────────────
+  trigger:
+    name: "1. Trigger · what started this run"
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      packages: write
     outputs:
-      image: ${{ steps.publish.outputs.image }}
+      image_base: ${{ steps.names.outputs.image_base }}
+      image: ${{ steps.names.outputs.image }}
     steps:
-      - name: "1. Trigger: show what started this run"
+      - name: "Show the event, branch and commit"
         run: |
           echo "Event:  ${{ github.event_name }}"
           echo "Ref:    ${{ github.ref }}"
           echo "Commit: ${{ github.sha }}"
           echo "Actor:  ${{ github.actor }}"
 
-      - name: "2. Checkout source code"
+      - name: "Work out the (lowercase) image name for this commit"
+        id: names
+        run: |
+          BASE="${REGISTRY}/${GITHUB_REPOSITORY,,}"
+          echo "image_base=$BASE" >> "$GITHUB_OUTPUT"
+          echo "image=${BASE}:${GITHUB_SHA}" >> "$GITHUB_OUTPUT"
+
+  # ───────────────────────── Stage 2: Code quality ─────────────────────────
+  lint:
+    name: "2. Lint · check code style"
+    needs: trigger
+    runs-on: ubuntu-latest
+    steps:
+      - name: "Checkout source code"
         uses: actions/checkout@v5
 
-      - name: "3a. Install dependencies · set up pnpm"
+      - name: "Install dependencies · set up pnpm"
         uses: pnpm/action-setup@v6
 
-      - name: "3b. Install dependencies · set up Node 22 with pnpm cache"
+      - name: "Install dependencies · set up Node 22 with pnpm cache"
         uses: actions/setup-node@v5
         with:
           node-version: 22
           cache: pnpm
 
-      - name: "3c. Install dependencies · pnpm install --frozen-lockfile"
+      - name: "Install dependencies · pnpm install --frozen-lockfile"
         run: pnpm install --frozen-lockfile
 
-      - name: "4. Lint"
+      - name: "Lint"
         run: pnpm lint
 
-      - name: "5. Unit tests"
+  unit-tests:
+    name: "2. Unit tests · check behaviour"
+    needs: trigger
+    runs-on: ubuntu-latest
+    steps:
+      - name: "Checkout source code"
+        uses: actions/checkout@v5
+
+      - name: "Install dependencies · set up pnpm"
+        uses: pnpm/action-setup@v6
+
+      - name: "Install dependencies · set up Node 22 with pnpm cache"
+        uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: "Install dependencies · pnpm install --frozen-lockfile"
+        run: pnpm install --frozen-lockfile
+
+      - name: "Unit tests"
         run: pnpm test
 
-      - name: "6. Build Docker image"
-        if: github.event_name == 'push' && github.ref == 'refs/heads/dev'
-        run: |
-          IMAGE="${REGISTRY}/${GITHUB_REPOSITORY,,}:${GITHUB_SHA}"
-          echo "IMAGE=$IMAGE" >> "$GITHUB_ENV"
-          docker build --build-arg APP_VERSION="${GITHUB_SHA}" -t "$IMAGE" .
-
-      - name: "7. Publish image to GHCR (tag = commit SHA)"
-        id: publish
-        if: github.event_name == 'push' && github.ref == 'refs/heads/dev'
-        run: |
-          echo "${{ secrets.GITHUB_TOKEN }}" | docker login "$REGISTRY" -u "${{ github.actor }}" --password-stdin
-          docker push "$IMAGE"
-          echo "image=$IMAGE" >> "$GITHUB_OUTPUT"
-          echo "Published \`$IMAGE\`" >> "$GITHUB_STEP_SUMMARY"
-
-  deploy-staging:
-    name: "CD · Deploy to Staging & Acceptance Test"
-    needs: ci
-    if: github.event_name == 'push' && github.ref == 'refs/heads/dev'
+  # ───────────────────────── Stage 3: Package ─────────────────────────
+  build-image:
+    name: "3. Build · package the app as a Docker image"
+    needs: [trigger, lint, unit-tests]
     runs-on: ubuntu-latest
-    environment:
-      name: staging
-      url: ${{ vars.STAGING_URL || 'http://localhost:3000' }}
-    concurrency:
-      group: staging
-      cancel-in-progress: false
+    steps:
+      - name: "Checkout source code"
+        uses: actions/checkout@v5
+
+      - name: "Build Docker image (commit SHA baked in as APP_VERSION)"
+        run: docker build --build-arg APP_VERSION="${GITHUB_SHA}" -t "${{ needs.trigger.outputs.image }}" .
+
+      - name: "Save image so the publish job uses exactly these bytes"
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: docker save "${{ needs.trigger.outputs.image }}" -o image.tar
+
+      - name: "Upload image archive"
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/upload-artifact@v7
+        with:
+          name: docker-image
+          path: image.tar
+          retention-days: 1
+          compression-level: 0
+
+  publish-image:
+    name: "4. Publish · push the image to GHCR"
+    needs: [trigger, build-image]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
     permissions:
       contents: read
       packages: write
-      actions: read
+    steps:
+      - name: "Download image archive"
+        uses: actions/download-artifact@v8
+        with:
+          name: docker-image
+
+      - name: "Load the image built in the previous job"
+        run: docker load -i image.tar
+
+      - name: "Log in to GHCR"
+        run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login "$REGISTRY" -u "${{ github.actor }}" --password-stdin
+
+      - name: "Push image tagged with the commit SHA"
+        run: |
+          docker push "${{ needs.trigger.outputs.image }}"
+          echo "Published \`${{ needs.trigger.outputs.image }}\`" >> "$GITHUB_STEP_SUMMARY"
+
+  # ───────────────────── Stage 5: Staging (merge to main) ─────────────────────
+  deploy-staging:
+    name: "5. Deploy · release the image to staging"
+    needs: [trigger, publish-image]
+    runs-on: ubuntu-latest
+    environment:
+      name: staging
+      url: ${{ vars.STAGING_URL }}
+    permissions:
+      contents: read
+      packages: read
+    outputs:
+      prev_sha: ${{ steps.previous.outputs.prev_sha }}
+      prev_image: ${{ steps.previous.outputs.prev_image }}
     env:
-      IMAGE: ${{ needs.ci.outputs.image }}
-      STAGING_URL: ${{ vars.STAGING_URL || 'http://localhost:3000' }}
+      IMAGE: ${{ needs.trigger.outputs.image }}
+      STAGING_URL: ${{ vars.STAGING_URL }}
       STAGING_SSH_HOST: ${{ vars.STAGING_SSH_HOST }}
       STAGING_SSH_USER: ${{ vars.STAGING_SSH_USER }}
-      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      RENDER_DEPLOY_HOOK: ${{ secrets.RENDER_DEPLOY_HOOK }}
+      STAGING_PORT: ${{ vars.STAGING_PORT }}
+      STAGING_CONTAINER: ${{ vars.STAGING_CONTAINER }}
+      REGISTRY_USER: ${{ github.actor }}
+      REGISTRY_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     steps:
-      - name: "Prepare: checkout deploy scripts and acceptance tests"
+      - name: "Checkout deploy scripts"
         uses: actions/checkout@v5
 
-      - name: "1. Use the exact image CI published (no rebuild)"
+      - name: "Check a staging target is configured"
         run: |
-          echo "${{ secrets.GITHUB_TOKEN }}" | docker login "$REGISTRY" -u "${{ github.actor }}" --password-stdin
-          docker pull "$IMAGE"
-          docker image inspect "$IMAGE" --format 'Image digest: {{index .RepoDigests 0}}'
-
-      - name: "Record previous staging image (rollback target)"
-        run: |
-          PREV_SHA=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow pipeline.yml --branch dev \
-            --event push --status success --limit 1 --json headSha -q '.[0].headSha // empty')
-          if [[ -n "$PREV_SHA" && "$PREV_SHA" != "$GITHUB_SHA" ]]; then
-            echo "PREV_SHA=$PREV_SHA" >> "$GITHUB_ENV"
-            echo "PREV_IMAGE=${REGISTRY}/${GITHUB_REPOSITORY,,}:${PREV_SHA}" >> "$GITHUB_ENV"
-            echo "Previous good staging image: ${PREV_SHA}"
-          else
-            echo "No previous successful staging deploy found; rollback will be skipped."
+          if [[ -z "$STAGING_URL" ]]; then
+            echo "::error::STAGING_URL is not set on the staging environment."
+            exit 1
+          fi
+          if [[ -z "$RENDER_DEPLOY_HOOK" && -z "$STAGING_SSH_HOST" ]]; then
+            echo "::error::Set RENDER_DEPLOY_HOOK (secret) or STAGING_SSH_HOST (variable) on the staging environment."
+            exit 1
           fi
 
-      - name: "2. Deploy to staging"
+      - name: "Use the exact image that was published (no rebuild)"
+        run: |
+          echo "${{ secrets.GITHUB_TOKEN }}" | docker login "$REGISTRY" -u "${{ github.actor }}" --password-stdin
+          docker buildx imagetools inspect "$IMAGE" | sed -n '1,6p'
+
+      - name: "Record the version staging runs now (rollback target)"
+        id: previous
+        run: |
+          BODY=$(curl -fsS --max-time 10 "${STAGING_URL%/}/health" 2>/dev/null || true)
+          PREV_SHA=$(jq -r '.version // empty' <<<"$BODY" 2>/dev/null || true)
+          PREV_IMAGE="${{ needs.trigger.outputs.image_base }}:${PREV_SHA}"
+          if [[ "$PREV_SHA" =~ ^[0-9a-f]{40}$ && "$PREV_SHA" != "$GITHUB_SHA" ]] \
+            && docker buildx imagetools inspect "$PREV_IMAGE" > /dev/null 2>&1; then
+            echo "prev_sha=$PREV_SHA" >> "$GITHUB_OUTPUT"
+            echo "prev_image=$PREV_IMAGE" >> "$GITHUB_OUTPUT"
+            echo "Staging currently runs ${PREV_SHA}; that image is the rollback target."
+          else
+            echo "No usable current version on staging (${PREV_SHA:-unreachable}); rollback will be skipped."
+          fi
+
+      - name: "Set up SSH access to the staging server"
+        if: env.STAGING_SSH_HOST != ''
+        env:
+          STAGING_SSH_KEY: ${{ secrets.STAGING_SSH_KEY }}
+          STAGING_SSH_KNOWN_HOSTS: ${{ vars.STAGING_SSH_KNOWN_HOSTS }}
+        run: ./scripts/setup-ssh.sh
+
+      - name: "Deploy to staging"
         run: ./scripts/deploy-staging.sh "$IMAGE"
 
-      - name: "3. Smoke test: wait for /health to report this commit"
-        run: ./scripts/smoke-test.sh "$STAGING_URL" "$GITHUB_SHA" 300
+  smoke-test:
+    name: "6. Smoke test · wait until staging runs this commit"
+    needs: deploy-staging
+    runs-on: ubuntu-latest
+    environment:
+      name: staging
+      url: ${{ vars.STAGING_URL }}
+    steps:
+      - name: "Checkout smoke test script"
+        uses: actions/checkout@v5
 
-      - name: "4a. Acceptance tests · set up pnpm"
+      - name: "Poll /health until it reports this commit SHA (5 min timeout)"
+        run: ./scripts/smoke-test.sh "${{ vars.STAGING_URL }}" "$GITHUB_SHA" 300
+
+  acceptance-tests:
+    name: "7. Acceptance tests · exercise the deployed app"
+    needs: smoke-test
+    runs-on: ubuntu-latest
+    environment:
+      name: staging
+      url: ${{ vars.STAGING_URL }}
+    env:
+      STAGING_URL: ${{ vars.STAGING_URL }}
+    steps:
+      - name: "Checkout acceptance tests"
+        uses: actions/checkout@v5
+
+      - name: "Install dependencies · set up pnpm"
         uses: pnpm/action-setup@v6
 
-      - name: "4b. Acceptance tests · set up Node 22 with pnpm cache"
+      - name: "Install dependencies · set up Node 22 with pnpm cache"
         uses: actions/setup-node@v5
         with:
           node-version: 22
           cache: pnpm
 
-      - name: "4c. Acceptance tests · run against staging"
-        run: |
-          pnpm install --frozen-lockfile
-          pnpm test:acceptance
+      - name: "Install dependencies · pnpm install --frozen-lockfile"
+        run: pnpm install --frozen-lockfile
 
-      - name: "5a. On success: tag image as staging-passed-<sha>"
-        if: success()
+      - name: "Install the Chromium browser for user journeys"
+        run: pnpm exec playwright install --with-deps chromium
+
+      - name: "Run acceptance tests and user journeys against STAGING_URL"
+        env:
+          EXPECTED_VERSION: ${{ github.sha }}
+        run: pnpm test:acceptance
+
+      - name: "Keep the browser report (screenshots and traces) if a journey fails"
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: playwright-report
+          path: |
+            playwright-report/
+            test-results/
+          retention-days: 7
+
+  mark-staging-passed:
+    name: "8. Mark image as staging-passed"
+    needs: [trigger, acceptance-tests]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: "Log in to GHCR"
+        run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login "$REGISTRY" -u "${{ github.actor }}" --password-stdin
+
+      - name: "Add the staging-passed-<sha> tag to the same image (no rebuild)"
         run: |
-          PASSED="${REGISTRY}/${GITHUB_REPOSITORY,,}:staging-passed-${GITHUB_SHA}"
-          docker buildx imagetools create -t "$PASSED" "$IMAGE"
+          PASSED="${{ needs.trigger.outputs.image_base }}:staging-passed-${GITHUB_SHA}"
+          docker buildx imagetools create -t "$PASSED" "${{ needs.trigger.outputs.image }}"
           echo "Staging passed: tagged \`$PASSED\`" >> "$GITHUB_STEP_SUMMARY"
 
-      - name: "5b. On failure: roll back staging to previous image"
-        if: failure()
+  rollback-staging:
+    name: "Roll back staging to the previous image"
+    needs: [deploy-staging, smoke-test, acceptance-tests]
+    if: >-
+      always() && (needs.deploy-staging.result == 'failure' ||
+      needs.smoke-test.result == 'failure' || needs.acceptance-tests.result == 'failure')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read
+    environment:
+      name: staging
+      url: ${{ vars.STAGING_URL }}
+    env:
+      STAGING_URL: ${{ vars.STAGING_URL }}
+      STAGING_SSH_HOST: ${{ vars.STAGING_SSH_HOST }}
+      STAGING_SSH_USER: ${{ vars.STAGING_SSH_USER }}
+      RENDER_DEPLOY_HOOK: ${{ secrets.RENDER_DEPLOY_HOOK }}
+      STAGING_PORT: ${{ vars.STAGING_PORT }}
+      STAGING_CONTAINER: ${{ vars.STAGING_CONTAINER }}
+      REGISTRY_USER: ${{ github.actor }}
+      REGISTRY_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      PREV_SHA: ${{ needs.deploy-staging.outputs.prev_sha }}
+      PREV_IMAGE: ${{ needs.deploy-staging.outputs.prev_image }}
+    steps:
+      - name: "Checkout deploy scripts"
+        uses: actions/checkout@v5
+
+      - name: "Set up SSH access to the staging server"
+        if: env.STAGING_SSH_HOST != ''
+        env:
+          STAGING_SSH_KEY: ${{ secrets.STAGING_SSH_KEY }}
+          STAGING_SSH_KNOWN_HOSTS: ${{ vars.STAGING_SSH_KNOWN_HOSTS }}
+        run: ./scripts/setup-ssh.sh
+
+      - name: "Redeploy the previous image"
         run: |
-          if [[ -z "${PREV_IMAGE:-}" ]]; then
+          if [[ -z "$PREV_IMAGE" ]]; then
             echo "::warning::No previous image to roll back to; staging left as-is."
             exit 0
           fi
           echo "::warning::Deployment of $GITHUB_SHA failed - rolling staging back to $PREV_IMAGE"
           ./scripts/deploy-staging.sh "$PREV_IMAGE"
-          ./scripts/smoke-test.sh "$STAGING_URL" "$PREV_SHA" 120
+
+      - name: "Confirm staging runs the previous version again"
+        run: |
+          [[ -z "$PREV_IMAGE" ]] && exit 0
+          ./scripts/smoke-test.sh "$STAGING_URL" "$PREV_SHA" 300
           echo "Rolled back staging to \`$PREV_IMAGE\`" >> "$GITHUB_STEP_SUMMARY"
 
-      - name: "Show staging container logs"
-        if: always() && env.STAGING_SSH_HOST == ''
-        run: docker logs staging-app 2>&1 | tail -50 || true
-
-  verify-release-candidate:
-    name: "CD · Verify Release Candidate Passed Staging"
-    needs: ci
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      packages: read
-    outputs:
-      dev_sha: ${{ steps.resolve.outputs.dev_sha }}
-    steps:
-      - name: "Prepare: checkout with parent commits"
-        uses: actions/checkout@v5
-        with:
-          fetch-depth: 2
-
-      - name: "1. Resolve the dev commit that was merged"
-        id: resolve
-        run: |
-          if DEV_SHA=$(git rev-parse --verify --quiet HEAD^2); then
-            echo "Merge commit detected: using second parent (dev head) $DEV_SHA"
-          else
-            DEV_SHA=$(git rev-parse HEAD)
-            echo "Not a merge commit: using HEAD $DEV_SHA"
-          fi
-          echo "dev_sha=$DEV_SHA" >> "$GITHUB_OUTPUT"
-
-      - name: "2. Verify staging-passed-<sha> exists in GHCR"
-        env:
-          DEV_SHA: ${{ steps.resolve.outputs.dev_sha }}
-        run: |
-          echo "${{ secrets.GITHUB_TOKEN }}" | docker login "$REGISTRY" -u "${{ github.actor }}" --password-stdin
-          PASSED="${REGISTRY}/${GITHUB_REPOSITORY,,}:staging-passed-${DEV_SHA}"
-          if ! docker buildx imagetools inspect "$PASSED" > /dev/null 2>&1; then
-            echo "::error::$PASSED not found. Only images that passed staging can be promoted (build once, deploy many)."
-            exit 1
-          fi
-          echo "Release candidate verified: \`$PASSED\`" >> "$GITHUB_STEP_SUMMARY"
-
-  promote-to-production:
-    name: "CD · Promote to Production (manual approval)"
-    needs: verify-release-candidate
+  # ───────────────────── Stage 9: Production (after review) ─────────────────────
+  release-production:
+    name: "9. Release · review approval, then deploy to production"
+    needs: [trigger, mark-staging-passed]
     runs-on: ubuntu-latest
     environment: production
     permissions:
       contents: read
       packages: write
-    env:
-      DEV_SHA: ${{ needs.verify-release-candidate.outputs.dev_sha }}
     steps:
-      - name: "3a. Retag approved image as release-<sha>"
+      - name: "Retag the approved image as release-<sha> (no rebuild)"
         run: |
           echo "${{ secrets.GITHUB_TOKEN }}" | docker login "$REGISTRY" -u "${{ github.actor }}" --password-stdin
-          BASE="${REGISTRY}/${GITHUB_REPOSITORY,,}"
-          docker buildx imagetools create -t "${BASE}:release-${DEV_SHA}" "${BASE}:staging-passed-${DEV_SHA}"
-          echo "Released \`${BASE}:release-${DEV_SHA}\`" >> "$GITHUB_STEP_SUMMARY"
+          BASE="${{ needs.trigger.outputs.image_base }}"
+          docker buildx imagetools create -t "${BASE}:release-${GITHUB_SHA}" "${BASE}:staging-passed-${GITHUB_SHA}"
+          echo "Released \`${BASE}:release-${GITHUB_SHA}\`" >> "$GITHUB_STEP_SUMMARY"
 
-      - name: "3b. Deploy to production (placeholder)"
-        run: echo "Production deploy out of scope - release-${DEV_SHA} is ready to deploy."
+      - name: "Deploy to production (placeholder)"
+        run: echo "Production deploy out of scope - release-${GITHUB_SHA} is ready to deploy."

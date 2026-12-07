@@ -1,111 +1,94 @@
 # cicd-pipeline
 
-GitHub Actions CI/CD pipeline: **CI on every PR and push, CD to staging on merge to `dev`, and a manual production approval gate on merge to `main`**. Images are built once on `dev`, and only images that passed staging can be promoted.
+[![Pipeline](https://github.com/Navo33/cicd-pipeline/actions/workflows/pipeline.yml/badge.svg?branch=main)](https://github.com/Navo33/cicd-pipeline/actions/workflows/pipeline.yml)
+
+GitHub Actions pipeline in clearly named stages. Feature branches and `dev` only get **integration checks** (lint, unit tests, Docker build check). A **merge to `main`** releases: build and publish the image, deploy to staging, smoke test, acceptance tests, then wait for review approval before production. Every stage is its own job, so the Actions graph shows exactly where a run is or failed. The image is built once per `main` commit, and production gets that same image.
 
 ## Branch strategy
 
-| Event | What runs |
+| Event | Stages that run |
 |---|---|
-| PR into `dev` or `main` | CI steps 1–5 (lint + unit tests) |
-| Push / merge to `dev` | CI 1–7 (adds build + publish) → **CD Staging** (deploy, smoke, acceptance, tag `staging-passed-<sha>` or roll back) |
-| Push / merge to `main` | CI 1–5 → **Verify release candidate** → **Promote to Production** (waits for manual approval) |
+| PR into `dev` or `main`, push to `dev` | 1 Trigger, 2 Lint + Unit tests, 3 Build (check only, nothing is published) |
+| Merge / push to `main` | 1–3 → 4 Publish → 5 Deploy to staging → 6 Smoke test → 7 Acceptance tests → 8 Mark `staging-passed-<sha>` (or **Roll back**) → 9 Review approval, then release to production |
 
 ```bash
 git checkout -b feature/x dev
 # ...work, commit, push...
-gh pr create --base dev --fill                      # CI runs on the PR
-gh pr merge --merge                                 # merge → deployed to staging
+gh pr create --base dev --fill                       # integration checks run on the PR
+gh pr merge                                          # dev: checks only, nothing deployed
 gh pr create --base main --head dev --title "Release"
-gh pr merge --merge                                 # merge commit (not squash) → production gate
+gh pr merge                                          # main: staging deploy, tests, then review gate
 ```
 
-Use a **merge commit** for `dev` → `main`. The production gate reads the merge commit's second parent (`HEAD^2`), which is the exact `dev` commit that passed staging. A squash would create a new SHA with no `staging-passed` image, and the gate would refuse it.
+Any merge method works: the image is built from the commit that lands on `main`.
 
 ## Pipeline
 
 ```mermaid
-flowchart TB
-    F([feature/*]) -- PR --> DEVPR
-    DEVPR{{PR into dev}} -- merge --> DEV([push to dev])
-    DEV -- PR --> MAINPR{{PR into main}}
-    MAINPR -- merge commit --> MAIN([push to main])
-
-    subgraph CI["CI · every PR and push"]
-        direction LR
-        CI1[1 Trigger] --> CI2[2 Checkout] --> CI3[3 Install deps] --> CI4[4 Lint] --> CI5[5 Unit tests]
-        CI5 -. push to dev only .-> CI6[6 Build image<br/>APP_VERSION=sha] --> CI7[7 Publish to GHCR<br/>:sha]
-    end
-
-    DEVPR --> CI1
-    MAINPR --> CI1
-    DEV --> CI1
-    MAIN --> CI1
-
-    subgraph STG["CD · Staging (env: staging)"]
-        direction LR
-        S1[1 Pull exact image] --> S2[2 Deploy] --> S3[3 Smoke test<br/>/health = sha] --> S4[4 Acceptance tests] --> S5[5 Tag<br/>staging-passed-sha]
-        S2 -. fail .-> RB[5 Roll back to<br/>previous image]
-        S3 -. fail .-> RB
-        S4 -. fail .-> RB
-    end
-
-    subgraph PROD["CD · Production gate"]
-        direction LR
-        P1[1 Resolve dev sha<br/>HEAD^2 or HEAD] --> P2[2 Verify<br/>staging-passed-sha exists] --> AP{{Manual approval<br/>env: production}} --> P3[3 Retag release-sha<br/>deploy placeholder]
-    end
-
-    CI7 --> S1
-    CI5 -- push to main --> P1
-    S5 -. image .-> P2
+flowchart LR
+    T[1 Trigger] --> L[2 Lint]
+    T --> U[2 Unit tests]
+    L --> B[3 Build image]
+    U --> B
+    B -- merge to main --> P[4 Publish to GHCR<br/>:sha]
+    P --> D[5 Deploy to staging]
+    D --> S[6 Smoke test<br/>/health = sha]
+    S --> A[7 Acceptance tests<br/>HTTP + Playwright]
+    A -- pass --> M[8 Mark staging-passed-sha]
+    D -. fail .-> R[Roll back staging]
+    S -. fail .-> R
+    A -. fail .-> R
+    M --> G{{Review approval<br/>env: production}} --> PR[9 Release<br/>retag release-sha]
 ```
 
-### CI (job `ci`)
+Branches: `feature/*` → PR → `dev` (checks only) → PR → `main` (staging, then production after review).
 
-| # | Step | What & why |
-|---|---|---|
-| 1 | Trigger | Logs the event, branch and commit so every run is traceable. |
-| 2 | Checkout | Fetches the exact commit being tested. |
-| 3 | Install deps | `pnpm install --frozen-lockfile` with the pnpm store cached. The frozen lockfile makes builds reproducible and fails if `package.json` and the lockfile drift. |
-| 4 | Lint | `pnpm lint` (ESLint). The cheapest check, so it runs first. |
-| 5 | Unit tests | `pnpm test` (Vitest + supertest, in-process, no network). Fast feedback on logic. |
-| 6 | Build Docker image | **Push to `dev` only.** Builds once with `APP_VERSION=<commit SHA>` baked in, so the running app can prove which build it is. |
-| 7 | Publish to GHCR | **Push to `dev` only.** Pushes `ghcr.io/<owner>/<repo>:<sha>` (lowercased). A SHA tag is immutable and traceable, unlike `latest`. |
+### Stage by stage
 
-PRs run only steps 1–5: there's no point publishing an image for unmerged code. Pushes to `main` also run only 1–5, because production promotes the image already verified on staging instead of building a new one.
-
-### CD · Staging (job `deploy-staging`, GitHub Environment `staging`)
-
-Runs only after CI succeeds on a push to `dev`. The environment only allows the `dev` branch.
-
-| # | Step | What & why |
-|---|---|---|
-| 1 | Use exact CI image | `docker pull` of the SHA tag CI pushed, with no rebuild. The artifact that was tested is the artifact that gets deployed. |
-| 2 | Deploy to staging | `scripts/deploy-staging.sh <image>`. Today this runs the container on the runner (`-p 3000:3000`). |
-| 3 | Smoke test | `scripts/smoke-test.sh` polls `/health` for up to 5 minutes until it reports this commit's SHA. That proves the *new* version is live, not an old one still answering. |
-| 4 | Acceptance tests | `pnpm test:acceptance` with `STAGING_URL` set. Real HTTP calls exercise a user flow: create item → appears in list → fetch by id, plus invalid input → 400. |
-| 5a | On success: tag | Adds the tag `staging-passed-<sha>` to the same image in GHCR (no rebuild, same digest). That tag is the proof production checks for. |
-| 5b | On failure: roll back | Redeploys the image from the last successful `dev` run and smoke-tests it. The job still stays **red**, so the failure is visible. |
-
-### CD · Production gate (push to `main`)
-
-Two jobs, so a bad candidate fails *before* anyone is asked to approve it:
-
-| Job | # | Step | What & why |
+| # | Stage (job) | Runs on | What & why |
 |---|---|---|---|
-| Verify Release Candidate | 1 | Resolve dev commit | For a merge commit uses `HEAD^2` (the merged `dev` head), otherwise `HEAD`. |
-| | 2 | Verify `staging-passed-<sha>` | Fails if the tag isn't in GHCR. Only images that passed staging can be promoted: **build once, deploy many**, never rebuild on `main`. |
-| Promote to Production (env `production`, required reviewer) | 3a | Retag `release-<sha>` | Runs only after a reviewer approves. Tags the verified image as a release, again with no rebuild. |
-| | 3b | Deploy placeholder | Echoes that the production deploy is out of scope. |
+| 1 | **Trigger** | everything | Logs the event, branch and commit so every run is traceable, and computes the lowercased GHCR image name once for all later stages. |
+| 2 | **Lint** | everything | Checkout → install (`pnpm install --frozen-lockfile`, pnpm cache) → `pnpm lint`. The frozen lockfile makes builds reproducible. |
+| 2 | **Unit tests** | everything | Same setup → `pnpm test`. Runs in parallel with lint, so neither waits for the other. |
+| 3 | **Build** | everything | `docker build` with `APP_VERSION=<commit SHA>` baked in, so the running app can prove which build it is. On PRs and `dev` it is only a build check: a broken Dockerfile or frontend build fails before it reaches `main`. |
+| 4 | **Publish** | merge to `main` | Pushes exactly the image built in stage 3 to `ghcr.io/<owner>/<repo>:<sha>`. A SHA tag is immutable and traceable, unlike `latest`. |
+| 5 | **Deploy to staging** | merge to `main` | Environment `staging`. Records the version staging runs now (rollback target), then runs `scripts/deploy-staging.sh` with the image published in stage 4: no rebuild. |
+| 6 | **Smoke test** | merge to `main` | `scripts/smoke-test.sh` polls `/health` for up to 5 minutes until it reports this commit's SHA, proving the *new* version is live, not an old one still answering. |
+| 7 | **Acceptance tests** | merge to `main` | `pnpm test:acceptance` with `STAGING_URL` set: HTTP checks, then Playwright user journeys in Chromium. A failing journey uploads screenshots and traces. |
+| 8 | **Mark staging-passed** | after 7 passes | Adds the tag `staging-passed-<sha>` to the same image (same digest). Production releases from this tag. |
+| – | **Roll back staging** | only if 5, 6 or 7 fails | Redeploys the version staging ran before this deploy and smoke-tests it. The failed stage keeps the run **red**, and production is never offered. |
+| 9 | **Release** | after 8 | Environment `production` with a required reviewer, so the run waits for **Approve**. Then retags the image `release-<sha>` and echoes that the production deploy is out of scope. **Build once, deploy many**: production never rebuilds. |
 
-## Moving staging to a real VM
+Merges to `main` are released one at a time. While a run waits for review, the next merge's run queues behind it; approve or reject the waiting one to let it through.
 
-The tests only know `STAGING_URL`, and the deploy logic lives in `scripts/deploy-staging.sh`. To deploy to a VM instead of the runner, set these **Environment variables** on the `staging` environment (Settings → Environments → staging):
+## Staging targets
 
-- `STAGING_SSH_HOST`: VM hostname/IP. When it's set, the script SSHes in and runs `docker pull` / `docker run` there.
-- `STAGING_SSH_USER`: SSH user (default `deploy`)
-- `STAGING_URL`: e.g. `http://<vm-ip>:3000`
+The tests only know `STAGING_URL`, and all deploy logic lives in `scripts/deploy-staging.sh`. The target comes from the `staging` environment's settings, first match wins:
 
-Then add an SSH key step (e.g. `webfactory/ssh-agent` with a `STAGING_SSH_KEY` secret) before **2. Deploy to staging**. The VM also needs `docker login ghcr.io` (or a public package). No test changes are needed.
+| Target | Configure | How it deploys |
+|---|---|---|
+| **VM over SSH** (current: AWS EC2) | Secret `STAGING_SSH_KEY`; variables `STAGING_SSH_HOST`, `STAGING_SSH_KNOWN_HOSTS`, `STAGING_URL`; optional `STAGING_SSH_USER` (`deploy`), `STAGING_PORT` (`3000`), `STAGING_CONTAINER` (`staging-app`) | SSHes in, lends the VM the run's temporary registry token, `docker pull` + `docker run`, then logs out. |
+| Render | Secret `RENDER_DEPLOY_HOOK`, variable `STAGING_URL` (and no `STAGING_SSH_HOST`) | POSTs the deploy hook with `imgURL=<image:sha>`. |
+| Local | nothing set | `docker run` on your own machine (not used by the workflow). |
+
+The smoke test waits for `/health` to report the new SHA, and rollback uses the same script, so both work for any target.
+
+### Server requirements
+
+- Ubuntu with Docker, and a `deploy` user in the `docker` group
+- SSH key login only (no passwords). GitHub's runners have changing IPs, so port 22 must accept connections from anywhere
+- The app port (default 3000) open
+
+### Reusing this for another repository
+
+Create a key pair for that repo, add the public key to `~deploy/.ssh/authorized_keys` on the server, then:
+
+```bash
+ssh-keyscan -t ed25519 <server-ip> > known_hosts
+./scripts/setup-staging-repo.sh <owner/repo> <server-ip> <private-key-file> known_hosts 3001
+```
+
+Check the scanned fingerprint against the server before trusting it. Two repos on one server need different ports (the last argument) and container names (set from the repo name by the script); open the new port in the firewall.
 
 ## Swapping in the real app
 
@@ -113,22 +96,24 @@ The pipeline is app-agnostic. The real app only has to provide:
 
 1. `pnpm lint`, `pnpm test`, `pnpm test:acceptance` scripts in `package.json`
 2. A committed `pnpm-lock.yaml`
-3. A `Dockerfile` that accepts `ARG APP_VERSION` and serves on container port `3000`
-4. `GET /health` returning `{"status":"ok","version":"<APP_VERSION>"}`
+3. A `Dockerfile` that accepts `ARG APP_VERSION` and serves on `$PORT` (default `3000`)
+4. `GET /health` returning `{"status":"ok","version":"<APP_VERSION>"}` (static sites: serve a build-time `health.json`)
 5. Acceptance tests that read their target from `process.env.STAGING_URL`
 
 Replace `src/`, `tests/`, `Dockerfile` and `package.json` with the real app's. Leave `.github/workflows/pipeline.yml` and `scripts/` unchanged.
 
-## Sample app (placeholder)
+## Sample app (placeholder frontend)
 
-Node 22 + Express, in-memory storage.
+React 19 + Vite, served by nginx. It shows the deployed commit SHA by fetching `/health`.
 
-| Method | Path | Response |
-|---|---|---|
-| GET | `/health` | `{status:"ok", version}` |
-| GET | `/api/items` | list of items |
-| GET | `/api/items/:id` | item, or 404 |
-| POST | `/api/items` | 201 with item; 400 if `name` is missing or empty |
+| Piece | How |
+|---|---|
+| Build | `pnpm build` → `vite build`, then `scripts/write-health.mjs` writes `dist/health.json` = `{status:"ok", version:<APP_VERSION>}` |
+| Image | Multi-stage `Dockerfile`: `node:22-alpine` builds, `nginxinc/nginx-unprivileged` (non-root) serves `dist/` |
+| `/health` | nginx maps `/health` to `health.json`, so a static site still satisfies the pipeline's health contract |
+| Port | nginx listens on `$PORT` (default 3000; Render injects its own), via `nginx/default.conf.template` |
+| Unit tests | Vitest + jsdom + Testing Library (`tests/unit`) |
+| Acceptance tests | `fetch` against `STAGING_URL`: page shell, JS bundle, SPA route fallback, `/health` |
 
 ```bash
 pnpm install
@@ -138,3 +123,5 @@ docker build --build-arg APP_VERSION=local -t app .
 docker run -d -p 3000:3000 app
 STAGING_URL=http://localhost:3000 pnpm test:acceptance
 ```
+
+Frontends need dev dependencies to build, so the Dockerfile installs with `pnpm install --frozen-lockfile` in the build stage; only the compiled `dist/` reaches the final image.
